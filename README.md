@@ -78,12 +78,12 @@ chmod +x /var/jb/var/mobile/sshd_standalone
 ## 运行
 
 ```
-sshd_standalone [--host 0.0.0.0] [--port 2222] [--user admin] [--password admpass] [--host-key PATH] [--config PATH]
+sshd_standalone [--host HOST] [--port 2222] [--user admin] [--password admpass] [--host-key PATH] [--config PATH]
 ```
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
-| `--host` | `0.0.0.0` | 监听地址。配置文件设置 `host` 时以文件为准 |
+| `--host` | `0.0.0.0` 和 `::`（双栈） | 监听地址。配置文件设置 `host` 时以文件为准 |
 | `--port` | `2222` | 监听端口。配置文件设置 `port` 时以文件为准 |
 | `--user` | `admin` | 登录用户名。加载配置文件时忽略 |
 | `--password` | `admpass` | 登录密码。加载配置文件时忽略 |
@@ -104,7 +104,7 @@ sshd_standalone [--host 0.0.0.0] [--port 2222] [--user admin] [--password admpas
 三种登录方式互不影响，段里有有效条目才打开。空段、省略的段，以及空行和 `#` 开头的行，都不算条目。`host`、`port`、`host-key` 写在任何段之前；写进 `[passwords]` 时它们是用户名。
 
 ```
-host = "0.0.0.0"
+# host = "0.0.0.0"   # 省略则默认双栈（0.0.0.0 和 ::）；设置则只监听该地址
 port = 2222
 host-key = "host_key"
 

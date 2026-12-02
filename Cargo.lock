@@ -1974,6 +1974,7 @@ dependencies = [
  "russh",
  "russh-sftp",
  "shell-words",
+ "socket2",
  "subtle",
  "tokio",
 ]

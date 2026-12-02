@@ -55,10 +55,6 @@ fn client_config() -> Arc<russh::client::Config> {
     })
 }
 
-async fn start_server() -> Result<Running> {
-    start_with(ServerConfig::with_password(DEFAULT_USER, DEFAULT_PASSWORD)).await
-}
-
 async fn start_with(auth: ServerConfig) -> Result<Running> {
     let key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -80,6 +76,10 @@ async fn start_with(auth: ServerConfig) -> Result<Running> {
         let _ = server.run_on_socket(config, &listener).await;
     });
     Ok(Running { addr, task })
+}
+
+async fn start_server() -> Result<Running> {
+    start_with(ServerConfig::with_password(DEFAULT_USER, DEFAULT_PASSWORD)).await
 }
 
 async fn handshake(addr: std::net::SocketAddr) -> Result<ClientHandle> {
@@ -1294,5 +1294,90 @@ async fn sftp_canonicalize_and_another_session_works() -> Result<()> {
         "{}",
         output.summary()
     );
+    Ok(())
+}
+
+fn scopeguard_abort(task: tokio::task::JoinHandle<()>) -> Running {
+    Running {
+        addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        task,
+    }
+}
+
+#[tokio::test]
+async fn dual_stack_listeners_accept_ipv4_and_ipv6_clients() -> Result<()> {
+    let has_ipv6 = tokio::net::TcpListener::bind("[::1]:0").await.is_ok();
+    let hosts = vec!["0.0.0.0".to_string(), "::".to_string()];
+
+    let mut listeners = None;
+    let mut port = 0;
+    for attempt in 0..3 {
+        let probe = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+        let candidate = probe.local_addr()?.port();
+        drop(probe);
+        match crate::bind_listeners(&hosts, candidate).await {
+            Ok(bound) => {
+                port = candidate;
+                listeners = Some(bound);
+                break;
+            }
+            Err(err) if attempt < 2 => {
+                log::debug!("retrying dual-stack bind on port {candidate}: {err}");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let listeners = listeners.expect("dual-stack listeners bound");
+    let addrs: Vec<std::net::SocketAddr> = listeners
+        .iter()
+        .map(tokio::net::TcpListener::local_addr)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert!(
+        addrs.iter().all(|addr| addr.port() == port),
+        "expected all listeners on port {port}: {addrs:?}"
+    );
+    assert!(
+        addrs.iter().any(|addr| addr.is_ipv4()),
+        "expected an IPv4 listener in {addrs:?}"
+    );
+    if has_ipv6 {
+        assert!(
+            addrs.iter().any(|addr| addr.is_ipv6()),
+            "expected an IPv6 listener in {addrs:?}"
+        );
+    }
+
+    let key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)?;
+    let config = Arc::new(russh::server::Config {
+        inactivity_timeout: Some(Duration::from_secs(120)),
+        auth_rejection_time: Duration::from_millis(20),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        channel_buffer_size: CHANNEL_QUEUE_CAPACITY,
+        nodelay: true,
+        keys: vec![key],
+        ..Default::default()
+    });
+    let server = SshServer {
+        config: Arc::new(ServerConfig::with_password(DEFAULT_USER, DEFAULT_PASSWORD)),
+    };
+    let task = tokio::spawn(async move {
+        let _ = crate::run_listeners(server, config, listeners).await;
+    });
+    let _guard = scopeguard_abort(task);
+
+    let mut targets = vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))];
+    if has_ipv6 {
+        targets.push(std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)));
+    }
+    for addr in targets {
+        let session = connect(addr).await?;
+        let output = exec(&session, "echo dual-stack-ok").await?;
+        assert_eq!(output.code, 0, "on {addr}: {}", output.summary());
+        assert!(
+            output.stdout.contains("dual-stack-ok"),
+            "on {addr}: {}",
+            output.summary()
+        );
+    }
     Ok(())
 }

@@ -162,44 +162,6 @@ pub fn unix_path() -> String {
     assemble_path(inherited.as_deref(), |dir| Path::new(dir).is_dir())
 }
 
-/// Resolve the process environment once for a new child. Keeping these related
-/// defaults together makes interactive shells and remote commands use the same
-/// executable, working directory, and Unix PATH/SHELL settings.
-struct SessionEnvironment {
-    shell_program: &'static str,
-    working_directory: PathBuf,
-    #[cfg(not(windows))]
-    path: String,
-}
-
-impl SessionEnvironment {
-    fn current() -> Self {
-        let shell_program = selected_shell_program();
-        let working_directory = session_cwd();
-        #[cfg(not(windows))]
-        let path = unix_path();
-
-        Self {
-            shell_program,
-            working_directory,
-            #[cfg(not(windows))]
-            path,
-        }
-    }
-
-    fn apply_to(&self, command: &mut impl CommandEnv, term: Option<&str>) {
-        if let Some(term) = term {
-            command.set_env("TERM", shell_term(term));
-        }
-        #[cfg(not(windows))]
-        {
-            command.set_env("PATH", &self.path);
-            command.set_env("SHELL", self.shell_program);
-        }
-        command.set_cwd(&self.working_directory);
-    }
-}
-
 /// Select the shell using the platform's documented preference order.
 fn selected_shell_program() -> &'static str {
     #[cfg(windows)]
@@ -265,6 +227,44 @@ pub fn session_cwd() -> PathBuf {
     let fallback = PathBuf::from("/");
 
     first_existing_dir(&candidates, &fallback)
+}
+
+/// Resolve the process environment once for a new child. Keeping these related
+/// defaults together makes interactive shells and remote commands use the same
+/// executable, working directory, and Unix PATH/SHELL settings.
+struct SessionEnvironment {
+    shell_program: &'static str,
+    working_directory: PathBuf,
+    #[cfg(not(windows))]
+    path: String,
+}
+
+impl SessionEnvironment {
+    fn current() -> Self {
+        let shell_program = selected_shell_program();
+        let working_directory = session_cwd();
+        #[cfg(not(windows))]
+        let path = unix_path();
+
+        Self {
+            shell_program,
+            working_directory,
+            #[cfg(not(windows))]
+            path,
+        }
+    }
+
+    fn apply_to(&self, command: &mut impl CommandEnv, term: Option<&str>) {
+        if let Some(term) = term {
+            command.set_env("TERM", shell_term(term));
+        }
+        #[cfg(not(windows))]
+        {
+            command.set_env("PATH", &self.path);
+            command.set_env("SHELL", self.shell_program);
+        }
+        command.set_cwd(&self.working_directory);
+    }
 }
 
 /// Environment shared by the interactive shell and remote commands.

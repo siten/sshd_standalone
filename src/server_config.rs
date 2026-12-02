@@ -13,7 +13,7 @@ use russh::keys::{Certificate, HashAlg, PublicKey};
 use russh::{MethodKind, MethodSet};
 use subtle::ConstantTimeEq;
 
-pub const DEFAULT_LISTEN_HOST: &str = "0.0.0.0";
+pub const DEFAULT_LISTEN_HOSTS: [&str; 2] = ["0.0.0.0", "::"];
 pub const DEFAULT_LISTEN_PORT: u16 = 2222;
 pub const DEFAULT_USER: &str = "admin";
 pub const DEFAULT_PASSWORD: &str = "admpass";
@@ -414,7 +414,7 @@ pub fn load_startup_config(explicit_path: Option<&Path>) -> Result<Option<Server
 
 /// Effective listener settings selected after config-file discovery.
 pub struct Listen {
-    pub host: String,
+    pub hosts: Vec<String>,
     pub port: u16,
     pub host_key: Option<PathBuf>,
 }
@@ -436,7 +436,7 @@ pub enum CliCommand {
     Run(Cli),
 }
 
-pub const HELP: &str = r#"Usage: sshd_standalone [--host 0.0.0.0] [--port 2222] [--user admin] [--password admpass] [--host-key PATH] [--config PATH]
+pub const HELP: &str = r#"Usage: sshd_standalone [--host HOST] [--port 2222] [--user admin] [--password admpass] [--host-key PATH] [--config PATH]
 
 --config selects a config file explicitly. Without it, a server.conf beside the
 executable is loaded when present. With a config file, its host, port, host-key,
@@ -445,9 +445,9 @@ omitted listen fields fall back to command-line values and then defaults.
 Authentication is file-only when a config is loaded; --user and --password are
 ignored.
 Without a config file, command-line values override built-in defaults. The
-server listens on 0.0.0.0:2222 and uses admin/admpass for password login.
+server listens on 0.0.0.0 and :: (port 2222) and uses admin/admpass for password login.
 
-  host = "0.0.0.0"
+  # host = "0.0.0.0"   # omit for dual-stack (0.0.0.0 and ::); set to bind a single address
   port = 2222
   host-key = "host_key"
 
@@ -545,10 +545,13 @@ pub fn resolve_startup(cli: &Cli, file: Option<ServerConfig>) -> Result<(Listen,
     let file_port = file.as_ref().and_then(|config| config.port);
     let file_host_key = file.as_ref().and_then(|config| config.host_key.as_deref());
 
-    let host = file_host
-        .or(cli.host.as_deref())
-        .unwrap_or(DEFAULT_LISTEN_HOST)
-        .to_string();
+    let hosts = match file_host.or(cli.host.as_deref()) {
+        Some(host) => vec![host.to_string()],
+        None => DEFAULT_LISTEN_HOSTS
+            .iter()
+            .map(|host| (*host).to_string())
+            .collect(),
+    };
     let port = match file_port {
         Some(port) => port,
         None => parse_cli_port(cli.port.as_deref())?.unwrap_or(DEFAULT_LISTEN_PORT),
@@ -567,7 +570,7 @@ pub fn resolve_startup(cli: &Cli, file: Option<ServerConfig>) -> Result<(Listen,
 
     Ok((
         Listen {
-            host,
+            hosts,
             port,
             host_key,
         },
@@ -828,7 +831,7 @@ mod tests {
             assert!(config.accepts_password("alice", "example-password"));
         }
 
-        assert_eq!(config.host(), Some("0.0.0.0"));
+        assert_eq!(config.host(), None);
         assert_eq!(config.port(), Some(2222));
         assert_eq!(config.host_key(), None);
     }
@@ -1129,7 +1132,7 @@ mod tests {
             panic!("help");
         };
         let (listen, config) = resolve_startup(&empty, None).unwrap();
-        assert_eq!(listen.host, "0.0.0.0");
+        assert_eq!(listen.hosts, vec!["0.0.0.0", "::"]);
         assert_eq!(listen.port, 2222);
         assert_eq!(listen.host_key, None);
         assert!(config.accepts_password("admin", "admpass"));
@@ -1150,7 +1153,7 @@ mod tests {
             panic!("help");
         };
         let (listen, config) = resolve_startup(&cli_overrides, None).unwrap();
-        assert_eq!(listen.host, "10.0.0.8");
+        assert_eq!(listen.hosts, vec!["10.0.0.8"]);
         assert_eq!(listen.port, 22);
         assert_eq!(listen.host_key.as_deref(), Some(Path::new("cli-key")));
         assert!(config.accepts_password("bob", "s"));
@@ -1180,7 +1183,7 @@ mod tests {
         );
         let file = ServerConfig::from_file(&file_config_path).unwrap();
         let (listen, config) = resolve_startup(&cli_with_bad_port, Some(file)).unwrap();
-        assert_eq!(listen.host, "127.0.0.1");
+        assert_eq!(listen.hosts, vec!["127.0.0.1"]);
         assert_eq!(listen.port, 2200);
         assert_eq!(
             listen.host_key.as_deref(),
@@ -1212,7 +1215,7 @@ mod tests {
             write_config("[passwords]\nalice = \"secret\"\n");
         let file = ServerConfig::from_file(&listen_fallback_path).unwrap();
         let (listen, config) = resolve_startup(&cli_overrides, Some(file)).unwrap();
-        assert_eq!(listen.host, "10.0.0.8");
+        assert_eq!(listen.hosts, vec!["10.0.0.8"]);
         assert_eq!(listen.port, 22);
         assert_eq!(listen.host_key.as_deref(), Some(Path::new("cli-key")));
         assert!(config.accepts_password("alice", "secret"));
