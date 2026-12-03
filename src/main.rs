@@ -63,7 +63,10 @@ fn bind_socket(addr: SocketAddr) -> std::io::Result<TcpListener> {
     TcpListener::from_std(std_listener)
 }
 
-pub(crate) async fn bind_listeners(hosts: &[String], port: u16) -> anyhow::Result<Vec<TcpListener>> {
+pub(crate) async fn bind_listeners(
+    hosts: &[String],
+    port: u16,
+) -> anyhow::Result<Vec<TcpListener>> {
     let mut addrs = Vec::new();
     for host in hosts {
         let host = host
@@ -120,8 +123,23 @@ pub(crate) async fn run_listeners(
         let mut server = server.clone();
         let config = Arc::clone(&config);
         join_set.spawn(async move {
-            let res = server.run_on_socket(config, &listener).await;
-            (addr, res)
+            loop {
+                match server.run_on_socket(Arc::clone(&config), &listener).await {
+                    Ok(()) => return (addr, Ok(())),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        log::warn!("Transient accept error on {addr}: {err}");
+                    }
+                    Err(err) => return (addr, Err(err)),
+                }
+            }
         });
     }
     let mut any_ok = false;
@@ -187,6 +205,7 @@ async fn main() -> anyhow::Result<()> {
         inactivity_timeout: Some(Duration::from_secs(3600)),
         auth_rejection_time: Duration::from_secs(2),
         auth_rejection_time_initial: Some(Duration::from_secs(0)),
+        nodelay: true,
         keys: vec![host_key],
         ..Default::default()
     };
@@ -221,7 +240,17 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    run_listeners(server, Arc::new(russh_config), listeners).await
+    tokio::select! {
+        res = run_listeners(server, Arc::new(russh_config), listeners) => res,
+        signal = tokio::signal::ctrl_c() => {
+            if let Err(err) = signal {
+                log::warn!("Failed to listen for Ctrl+C: {err}");
+            } else {
+                log::info!("Received shutdown signal; stopping SSH server");
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

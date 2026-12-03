@@ -22,9 +22,8 @@ pub struct SpawnedPtyShell {
     pub child: Box<dyn portable_pty::Child + Send + Sync>,
 }
 
-/// Chunks queued between the SSH channel and a pipe. Further input is dropped
-/// so a client that keeps sending cannot stall the session loop.
-pub const IO_CHUNKS: usize = 32;
+/// Maximum unread stdin bytes buffered in memory per session channel.
+const MAX_STDIN_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_PTY_SIZE: PtySize = PtySize {
     rows: 24,
     cols: 80,
@@ -269,12 +268,23 @@ impl SessionEnvironment {
 
 /// Environment shared by the interactive shell and remote commands.
 /// `term` is set only for a PTY shell.
-fn build_shell_command(environment: &SessionEnvironment, term: &str) -> CommandBuilder {
-    let mut command = CommandBuilder::new(environment.shell_program);
-    #[cfg(not(windows))]
-    command.arg("-i");
-    environment.apply_to(&mut command, Some(term));
-    command
+fn build_shell_command(
+    environment: &SessionEnvironment,
+    term: &str,
+    command: Option<&str>,
+) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new(environment.shell_program);
+    if let Some(line) = command {
+        #[cfg(windows)]
+        cmd.args(["/C", line]);
+        #[cfg(not(windows))]
+        cmd.args(["-c", line]);
+    } else {
+        #[cfg(not(windows))]
+        cmd.arg("-i");
+    }
+    environment.apply_to(&mut cmd, Some(term));
+    cmd
 }
 
 // ---------------------------------------------------------------------------
@@ -292,7 +302,7 @@ async fn finish_pump(mut task: tokio::task::JoinHandle<()>) {
 }
 
 #[cfg(windows)]
-async fn finish_windows_pty(master: &PtyMasterHandle) -> bool {
+pub async fn finish_windows_pty(master: &PtyMasterHandle) -> bool {
     use portable_pty::win::conpty::ConPtyMasterPty;
 
     let shutdown = master.lock().ok().and_then(|master| {
@@ -329,7 +339,9 @@ async fn finish_windows_pty(master: &PtyMasterHandle) -> bool {
     }
 }
 
-async fn release_pty_child(mut child: Box<dyn portable_pty::Child + Send + Sync>) {
+/// Only the direct child is signaled; killing descendant process trees is
+/// intentionally omitted to avoid platform-specific `unsafe` FFI (Job Objects / `killpg`).
+pub async fn release_pty_child(mut child: Box<dyn portable_pty::Child + Send + Sync>) {
     let mut killer = child.clone_killer();
     let _ = killer.kill();
     let _ = tokio::task::spawn_blocking(move || {
@@ -338,17 +350,92 @@ async fn release_pty_child(mut child: Box<dyn portable_pty::Child + Send + Sync>
     .await;
 }
 
+struct BoundedStdin {
+    tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl BoundedStdin {
+    fn channel() -> (
+        Self,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queued_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (
+            Self {
+                tx: Some(tx),
+                queued_bytes: Arc::clone(&queued_bytes),
+            },
+            rx,
+            queued_bytes,
+        )
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        use std::sync::atomic::Ordering;
+
+        let Some(tx) = self.tx.as_ref() else {
+            return;
+        };
+        let prev = self.queued_bytes.fetch_add(data.len(), Ordering::AcqRel);
+        if prev.saturating_add(data.len()) <= MAX_STDIN_BYTES {
+            if tx.send(data.to_vec()).is_err() {
+                self.queued_bytes.fetch_sub(data.len(), Ordering::AcqRel);
+                self.tx = None;
+            }
+        } else {
+            self.queued_bytes.fetch_sub(data.len(), Ordering::AcqRel);
+            log::warn!("session stdin buffer limit exceeded; closing child stdin");
+            self.tx = None;
+        }
+    }
+
+    fn close(&mut self) {
+        self.tx = None;
+    }
+}
+
+fn drain_batch(rx: &mut mpsc::Receiver<Vec<u8>>, first: Vec<u8>) -> Vec<Vec<u8>> {
+    let mut batch = vec![first];
+    while let Ok(more) = rx.try_recv() {
+        batch.push(more);
+    }
+    batch
+}
+
+fn drain_unbounded_batch(
+    rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    first: Vec<u8>,
+) -> Vec<Vec<u8>> {
+    let mut batch = vec![first];
+    while let Ok(more) = rx.try_recv() {
+        batch.push(more);
+    }
+    batch
+}
+
 async fn write_pty_input(
-    mut stdin_rx: mpsc::Receiver<Vec<u8>>,
+    mut stdin_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
     mut writer: Box<dyn std::io::Write + Send>,
 ) {
     use std::io::Write;
+    use std::sync::atomic::Ordering;
+
     while let Some(bytes) = stdin_rx.recv().await {
+        // Write everything already queued, then flush once. A single keystroke
+        // is its own batch, so it is still sent immediately.
+        let batch = drain_unbounded_batch(&mut stdin_rx, bytes);
+        let batch_bytes: usize = batch.iter().map(Vec::len).sum();
         let written = tokio::task::spawn_blocking(move || {
-            let ok = writer.write_all(&bytes).is_ok() && writer.flush().is_ok();
+            let ok =
+                batch.iter().all(|chunk| writer.write_all(chunk).is_ok()) && writer.flush().is_ok();
             (writer, ok)
         })
         .await;
+        queued_bytes.fetch_sub(batch_bytes, Ordering::AcqRel);
         match written {
             Ok((restored, true)) => writer = restored,
             Ok((restored, false)) => {
@@ -366,8 +453,12 @@ async fn write_pty_input(
 // Interactive PTY shell
 // ---------------------------------------------------------------------------
 
-/// Open a real PTY and spawn the platform's interactive shell on its slave end.
-pub async fn spawn_pty_shell(size: PtySize, term: &str) -> Result<SpawnedPtyShell, ()> {
+/// Open a real PTY and spawn an interactive shell or `-t` command on its slave end.
+pub async fn spawn_pty_shell(
+    size: PtySize,
+    term: &str,
+    command: Option<&str>,
+) -> Result<SpawnedPtyShell, ()> {
     let pty_pair = match native_pty_system().openpty(size) {
         Ok(pair) => pair,
         Err(error) => {
@@ -379,7 +470,7 @@ pub async fn spawn_pty_shell(size: PtySize, term: &str) -> Result<SpawnedPtyShel
     let environment = SessionEnvironment::current();
     let child = match pty_pair
         .slave
-        .spawn_command(build_shell_command(&environment, term))
+        .spawn_command(build_shell_command(&environment, term, command))
     {
         Ok(child) => child,
         Err(error) => {
@@ -404,14 +495,25 @@ pub async fn spawn_pty_shell(size: PtySize, term: &str) -> Result<SpawnedPtyShel
     })
 }
 
+async fn fail_pty_setup(
+    channel: Channel<Msg>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    master: &PtyMasterHandle,
+    message: &[u8],
+) -> u32 {
+    let _ = channel.data_bytes(message.to_vec()).await;
+    release_pty_child(child).await;
+    #[cfg(windows)]
+    finish_windows_pty(master).await;
+    1
+}
+
 /// Interactive shell on a PTY.
 ///
-/// Keystrokes arrive on `stdin_rx`. Channel EOF drops that sender, the PTY
-/// writer is dropped, and the shell sees EOF. Channel Close kills the child.
-/// The channel receiver is drained until then so russh can keep reading.
+/// Keystrokes arrive via `channel.wait()`. Channel EOF closes stdin so the
+/// shell sees EOF; Channel Close kills the direct child.
 pub async fn run_pty_shell(
     mut channel: Channel<Msg>,
-    stdin_rx: mpsc::Receiver<Vec<u8>>,
     master: PtyMasterHandle,
     mut child: Box<dyn portable_pty::Child + Send + Sync>,
 ) -> u32 {
@@ -420,29 +522,19 @@ pub async fn run_pty_shell(
     let reader = match master.lock().ok().and_then(|m| m.try_clone_reader().ok()) {
         Some(reader) => reader,
         None => {
-            let _ = channel
-                .data_bytes(b"failed to obtain PTY reader\r\n".to_vec())
+            return fail_pty_setup(channel, child, &master, b"failed to obtain PTY reader\r\n")
                 .await;
-            release_pty_child(child).await;
-            #[cfg(windows)]
-            finish_windows_pty(&master).await;
-            return 1;
         }
     };
     let writer = match master.lock().ok().and_then(|m| m.take_writer().ok()) {
         Some(writer) => writer,
         None => {
-            let _ = channel
-                .data_bytes(b"failed to obtain PTY writer\r\n".to_vec())
+            return fail_pty_setup(channel, child, &master, b"failed to obtain PTY writer\r\n")
                 .await;
-            release_pty_child(child).await;
-            #[cfg(windows)]
-            finish_windows_pty(&master).await;
-            return 1;
         }
     };
 
-    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(IO_CHUNKS);
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(32);
     let reader_task = tokio::task::spawn_blocking(move || {
         let mut reader = reader;
         let mut buf = [0u8; 8192];
@@ -459,9 +551,12 @@ pub async fn run_pty_shell(
     });
 
     let mut ch_writer = channel.make_writer();
+    let (mut stdin_buf, stdin_rx, stdin_queued) = BoundedStdin::channel();
     let mut channel_task = tokio::spawn(async move {
         loop {
             match channel.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => stdin_buf.push(&data),
+                Some(russh::ChannelMsg::Eof) => stdin_buf.close(),
                 Some(russh::ChannelMsg::Close) | None => break,
                 Some(_) => {}
             }
@@ -469,26 +564,35 @@ pub async fn run_pty_shell(
     });
     let output_task = tokio::spawn(async move {
         while let Some(chunk) = out_rx.recv().await {
-            if ch_writer.write_all(&chunk).await.is_err() {
+            let batch = drain_batch(&mut out_rx, chunk);
+            let mut failed = false;
+            for item in batch {
+                if ch_writer.write_all(&item).await.is_err() {
+                    failed = true;
+                    break;
+                }
+            }
+            if failed || ch_writer.flush().await.is_err() {
                 break;
             }
-            let _ = ch_writer.flush().await;
         }
     });
-    let input_task = tokio::spawn(write_pty_input(stdin_rx, writer));
+    let input_task = tokio::spawn(write_pty_input(stdin_rx, stdin_queued, writer));
 
     let mut killer = child.clone_killer();
     let mut child_wait = tokio::task::spawn_blocking(move || {
         child.wait().map(|status| status.exit_code()).unwrap_or(1)
     });
-    let exit = tokio::select! {
+    let (exit, closed_by_peer) = tokio::select! {
         biased;
-        result = &mut child_wait => result.unwrap_or(1),
+        result = &mut child_wait => (result.unwrap_or(1), false),
         _ = &mut channel_task => {
             let _ = killer.kill();
-            child_wait.await.unwrap_or(1)
+            (child_wait.await.unwrap_or(1), true)
         }
     };
+    #[cfg(windows)]
+    let _ = closed_by_peer;
 
     // Drop the PTY writer before waiting on output. Some backends hang if the
     // writer is still open while output is drained after the shell exits.
@@ -501,12 +605,13 @@ pub async fn run_pty_shell(
         channel_task.abort();
         let _ = channel_task.await;
     }
-    finish_pump(output_task).await;
     #[cfg(windows)]
     {
-        // The output receiver is gone, so a reader blocked on forwarding can
-        // exit. Shutdown cancels forwarding I/O, then drains the reserved output
-        // pipe concurrently with ClosePseudoConsole and joins both workers.
+        // ConPTY keeps the output pipe open until `ClosePseudoConsole` runs, and
+        // `finish_windows_pty` cancels forwarding I/O and sinks remaining pipe
+        // bytes to prevent deadlocks under backpressure. Give `output_task` a
+        // bounded 500ms window to flush normal output before closing ConPTY.
+        finish_pump(output_task).await;
         let closed = finish_windows_pty(&master).await;
         let mut reader_task = reader_task;
         let reader_finished = matches!(
@@ -528,8 +633,17 @@ pub async fn run_pty_shell(
     }
     #[cfg(not(windows))]
     {
-        // Preserve the existing Unix backend behavior.
-        let _ = tokio::time::timeout(Duration::from_millis(500), reader_task).await;
+        // Wait briefly for the PTY reader to reach EOF; if a background child
+        // keeps the slave fd open, detach it and bound `output_task` so the
+        // session does not hang waiting on `out_tx` to drop.
+        let reader_finished = tokio::time::timeout(Duration::from_millis(500), reader_task)
+            .await
+            .is_ok();
+        if !closed_by_peer && reader_finished {
+            let _ = output_task.await;
+        } else {
+            finish_pump(output_task).await;
+        }
         exit
     }
 }
@@ -539,25 +653,35 @@ pub async fn run_pty_shell(
 // ---------------------------------------------------------------------------
 
 async fn write_command_stdin(
-    mut inbound: mpsc::Receiver<Vec<u8>>,
+    mut inbound: mpsc::UnboundedReceiver<Vec<u8>>,
+    queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
     mut stdin: Option<tokio::process::ChildStdin>,
 ) {
+    use std::sync::atomic::Ordering;
+
     while let Some(data) = inbound.recv().await {
+        let len = data.len();
         let failed = match stdin.as_mut() {
-            Some(writer) => writer.write_all(&data).await.is_err() || writer.flush().await.is_err(),
+            Some(writer) => writer.write_all(&data).await.is_err(),
             None => false,
         };
+        queued_bytes.fetch_sub(len, Ordering::AcqRel);
         if failed {
             stdin = None;
         }
     }
     if let Some(mut writer) = stdin {
+        // One flush waits out the last Windows pipe write, then shutdown sends EOF.
+        let _ = writer.flush().await;
         let _ = writer.shutdown().await;
     }
 }
 
 fn process_exit_code(status: std::process::ExitStatus) -> u32 {
     if let Some(code) = status.code() {
+        #[cfg(windows)]
+        return code as u32;
+        #[cfg(not(windows))]
         return u32::try_from(code).unwrap_or(1);
     }
     #[cfg(unix)]
@@ -588,8 +712,11 @@ where
                 }
             }
         }
+        // Do not call `writer.shutdown()` here: `stdout` and `stderr` share the
+        // channel, so shutting down one stream would send `SSH_MSG_CHANNEL_EOF`
+        // while the other stream may still be writing. `finish_session_channel`
+        // sends EOF once both pumps finish.
         let _ = writer.flush().await;
-        let _ = writer.shutdown().await;
     }
 }
 
@@ -639,9 +766,11 @@ pub async fn run_command(mut channel: Channel<Msg>, command: &str) -> u32 {
     let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
-            let _ = channel
-                .data_bytes(format!("failed to spawn command: {error}\r\n").into_bytes())
+            let mut stderr = channel.make_writer_ext(Some(1));
+            let _ = stderr
+                .write_all(format!("failed to spawn command: {error}\r\n").as_bytes())
                 .await;
+            let _ = stderr.flush().await;
             return 127;
         }
     };
@@ -651,10 +780,11 @@ pub async fn run_command(mut channel: Channel<Msg>, command: &str) -> u32 {
     let stderr = child.stderr.take();
     let out_task = tokio::spawn(pump(stdout, channel.make_writer()));
     let err_task = tokio::spawn(pump(stderr, channel.make_writer_ext(Some(1))));
-    let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>(IO_CHUNKS);
-    let mut stdin_tx = Some(stdin_tx);
-    let stdin_task = tokio::spawn(write_command_stdin(stdin_rx, stdin));
+    let (mut stdin_buf, stdin_rx, stdin_queued) = BoundedStdin::channel();
+    let stdin_task = tokio::spawn(write_command_stdin(stdin_rx, stdin_queued, stdin));
 
+    #[cfg_attr(windows, allow(unused_variables, unused_assignments))]
+    let mut closed_by_peer = false;
     let exit_code = loop {
         tokio::select! {
             biased;
@@ -666,18 +796,11 @@ pub async fn run_command(mut channel: Channel<Msg>, command: &str) -> u32 {
             }
             msg = channel.wait() => {
                 match msg {
-                    Some(russh::ChannelMsg::Data { data }) => {
-                        // `try_send` never waits. A full queue drops the chunk
-                        // so this arm cannot hide Close behind a blocked write.
-                        if let Some(tx) = stdin_tx.as_ref() {
-                            let _ = tx.try_send(data.to_vec());
-                        }
-                    }
-                    Some(russh::ChannelMsg::Eof) => {
-                        stdin_tx.take();
-                    }
+                    Some(russh::ChannelMsg::Data { data }) => stdin_buf.push(&data),
+                    Some(russh::ChannelMsg::Eof) => stdin_buf.close(),
                     Some(russh::ChannelMsg::Close) | None => {
-                        stdin_tx.take();
+                        closed_by_peer = true;
+                        stdin_buf.close();
                         let _ = child.start_kill();
                         break match child.wait().await {
                             Ok(status) => process_exit_code(status),
@@ -690,12 +813,17 @@ pub async fn run_command(mut channel: Channel<Msg>, command: &str) -> u32 {
         }
     };
 
-    drop(stdin_tx);
+    drop(stdin_buf);
     drop(channel);
     stdin_task.abort();
     let _ = stdin_task.await;
-    finish_pump(out_task).await;
-    finish_pump(err_task).await;
+    if closed_by_peer {
+        finish_pump(out_task).await;
+        finish_pump(err_task).await;
+    } else {
+        let _ = out_task.await;
+        let _ = err_task.await;
+    }
     exit_code
 }
 

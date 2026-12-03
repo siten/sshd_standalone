@@ -209,19 +209,22 @@ impl From<std::process::ExitStatus> for ExitStatus {
     fn from(status: std::process::ExitStatus) -> ExitStatus {
         #[cfg(unix)]
         {
+            use std::convert::TryFrom;
             use std::os::unix::process::ExitStatusExt;
 
-            if let Some(signal) = status.signal() {
-                let signame = unsafe { libc::strsignal(signal) };
+            if let Some(raw_signal) = status.signal() {
+                let signame = unsafe { libc::strsignal(raw_signal) };
                 let signal = if signame.is_null() {
-                    format!("Signal {}", signal)
+                    format!("Signal {}", raw_signal)
                 } else {
                     let signame = unsafe { std::ffi::CStr::from_ptr(signame) };
                     signame.to_string_lossy().to_string()
                 };
 
                 return ExitStatus {
-                    code: status.code().map(|c| c as u32).unwrap_or(1),
+                    code: status.code().map(|c| c as u32).unwrap_or_else(|| {
+                        u32::try_from(raw_signal).map_or(1, |s| 128u32.saturating_add(s))
+                    }),
                     signal: Some(signal),
                 };
             }

@@ -6,16 +6,14 @@ use std::sync::Arc;
 use portable_pty::PtySize;
 use russh::server::{Auth, Handler, Msg, Session};
 use russh::{Channel, ChannelId, Pty};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::Mutex;
 
 use crate::scp;
 use crate::server_config::ServerConfig;
-use crate::session::{
-    self, clamp_pty_size, PtyMasterHandle, SpawnedPtyShell, DEFAULT_PTY_SIZE, IO_CHUNKS,
-};
+use crate::session::{self, clamp_pty_size, PtyMasterHandle, SpawnedPtyShell, DEFAULT_PTY_SIZE};
 use crate::sftp;
 
-/// `pty-req` parameters. The PTY is opened later, in `shell_request`.
+/// `pty-req` parameters. The PTY is opened later, in `spawn_pty_session`.
 #[derive(Clone)]
 struct RequestedPty {
     size: PtySize,
@@ -29,9 +27,6 @@ pub struct ClientHandler {
     pending_channels: HashMap<ChannelId, Channel<Msg>>,
     /// Client terminal name and window size from `pty-req`.
     requested_ptys: HashMap<ChannelId, RequestedPty>,
-    /// Interactive keystrokes. Bounded so `data` can use `try_send` and never
-    /// block the session loop.
-    shell_inputs: Arc<Mutex<HashMap<ChannelId, mpsc::Sender<Vec<u8>>>>>,
     /// Active PTY masters keyed by channel, used to apply window resizes.
     pty_masters: Arc<Mutex<HashMap<ChannelId, PtyMasterHandle>>>,
     pty_allowed: bool,
@@ -51,6 +46,65 @@ impl ClientHandler {
             }
         }
     }
+
+    async fn spawn_pty_session(
+        &mut self,
+        channel_id: ChannelId,
+        channel: Channel<Msg>,
+        requested: Option<RequestedPty>,
+        command: Option<&str>,
+        session: &mut Session,
+    ) -> Result<(), russh::Error> {
+        let size = clamp_pty_size(
+            requested
+                .as_ref()
+                .map(|pty| pty.size)
+                .unwrap_or(DEFAULT_PTY_SIZE),
+        );
+        let term = requested.map(|pty| pty.term).unwrap_or_default();
+
+        let SpawnedPtyShell { master, child } =
+            match session::spawn_pty_shell(size, &term, command).await {
+                Ok(spawned) => spawned,
+                Err(()) => {
+                    let _ = session.channel_failure(channel_id);
+                    return Ok(());
+                }
+            };
+
+        self.pty_masters
+            .lock()
+            .await
+            .insert(channel_id, Arc::clone(&master));
+
+        if let Err(err) = session.channel_success(channel_id) {
+            self.pty_masters.lock().await.remove(&channel_id);
+            session::release_pty_child(child).await;
+            #[cfg(windows)]
+            session::finish_windows_pty(&master).await;
+            return Err(err);
+        }
+
+        let handle = session.handle();
+        let pty_masters = Arc::clone(&self.pty_masters);
+
+        tokio::spawn(async move {
+            let exit_code = session::run_pty_shell(channel, master, child).await;
+            pty_masters.lock().await.remove(&channel_id);
+            finish_session_channel(handle, channel_id, exit_code).await;
+        });
+
+        Ok(())
+    }
+}
+
+fn pty_size_from_u32(col_width: u32, row_height: u32, pix_width: u32, pix_height: u32) -> PtySize {
+    clamp_pty_size(PtySize {
+        rows: u16::try_from(row_height).unwrap_or(u16::MAX),
+        cols: u16::try_from(col_width).unwrap_or(u16::MAX),
+        pixel_width: u16::try_from(pix_width).unwrap_or(u16::MAX),
+        pixel_height: u16::try_from(pix_height).unwrap_or(u16::MAX),
+    })
 }
 
 fn reject_auth() -> Auth {
@@ -155,46 +209,18 @@ impl Handler for ClientHandler {
         Ok(())
     }
 
-    async fn channel_eof(
-        &mut self,
-        channel: ChannelId,
-        _session: &mut Session,
-    ) -> Result<(), Self::Error> {
-        // Closing stdin lets the shell see EOF and exit on its own.
-        self.shell_inputs.lock().await.remove(&channel);
-        self.pending_channels.remove(&channel);
-        Ok(())
-    }
-
     async fn channel_close(
         &mut self,
         channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.shell_inputs.lock().await.remove(&channel);
         self.pty_masters.lock().await.remove(&channel);
         self.requested_ptys.remove(&channel);
         self.pending_channels.remove(&channel);
         Ok(())
     }
 
-    /// Interactive keystrokes. russh also queues the same bytes on the channel;
-    /// the shell task discards that copy. `try_send` drops a chunk when the PTY
-    /// is not reading, so this handler does not stall the session loop.
-    async fn data(
-        &mut self,
-        channel: ChannelId,
-        data: &[u8],
-        _session: &mut Session,
-    ) -> Result<(), Self::Error> {
-        let tx = self.shell_inputs.lock().await.get(&channel).cloned();
-        if let Some(tx) = tx {
-            let _ = tx.try_send(data.to_vec());
-        }
-        Ok(())
-    }
-
-    /// Record the client terminal name and size. The PTY is opened in `shell_request`.
+    /// Record the client terminal name and size. The PTY is opened in `spawn_pty_session`.
     async fn pty_request(
         &mut self,
         channel: ChannelId,
@@ -213,12 +239,7 @@ impl Handler for ClientHandler {
         self.requested_ptys.insert(
             channel,
             RequestedPty {
-                size: PtySize {
-                    rows: row_height as u16,
-                    cols: col_width as u16,
-                    pixel_width: pix_width as u16,
-                    pixel_height: pix_height as u16,
-                },
+                size: pty_size_from_u32(col_width, row_height, pix_width, pix_height),
                 term: term.to_string(),
             },
         );
@@ -236,14 +257,9 @@ impl Handler for ClientHandler {
         pix_height: u32,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let size = clamp_pty_size(PtySize {
-            rows: row_height as u16,
-            cols: col_width as u16,
-            pixel_width: pix_width as u16,
-            pixel_height: pix_height as u16,
-        });
-        if let Some(master) = self.pty_masters.lock().await.get(&channel) {
-            let master = Arc::clone(master);
+        let size = pty_size_from_u32(col_width, row_height, pix_width, pix_height);
+        let master = self.pty_masters.lock().await.get(&channel).cloned();
+        if let Some(master) = master {
             // resize is a quick blocking ioctl; run it on a blocking thread.
             let _ = tokio::task::spawn_blocking(move || {
                 if let Ok(m) = master.lock() {
@@ -251,6 +267,8 @@ impl Handler for ClientHandler {
                 }
             })
             .await;
+        } else if let Some(requested) = self.requested_ptys.get_mut(&channel) {
+            requested.size = size;
         }
         Ok(())
     }
@@ -264,9 +282,27 @@ impl Handler for ClientHandler {
         let Some(channel) = self.take_channel(channel_id, session)? else {
             return Ok(());
         };
+        let requested = self.requested_ptys.remove(&channel_id);
 
         let command = String::from_utf8_lossy(data).into_owned();
         let scp_cmd = scp::parse_scp_command(&command);
+        if scp_cmd.is_none() {
+            if let Some(requested) = requested {
+                log::info!(
+                    "exec request on {channel_id:?}: command ({} bytes, pty)",
+                    command.len()
+                );
+                return self
+                    .spawn_pty_session(
+                        channel_id,
+                        channel,
+                        Some(requested),
+                        Some(&command),
+                        session,
+                    )
+                    .await;
+            }
+        }
         if scp_cmd.is_some() {
             log::info!("exec request on {channel_id:?}: scp");
         } else {
@@ -306,6 +342,7 @@ impl Handler for ClientHandler {
             let Some(channel) = self.take_channel(channel_id, session)? else {
                 return Ok(());
             };
+            self.requested_ptys.remove(&channel_id);
 
             // Acknowledge the subsystem request, then hand the channel stream
             // to the SFTP server. It runs in its own task; the wrapper maps
@@ -313,8 +350,17 @@ impl Handler for ClientHandler {
             // retrying a reset stream indefinitely.
             session.channel_success(channel_id)?;
 
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let handle = session.handle();
+            tokio::spawn(async move {
+                if let Ok(stream) = done_rx.await {
+                    finish_session_channel(handle, channel_id, 0).await;
+                    drop(stream);
+                }
+            });
+
             let sftp = sftp::SftpSession::default();
-            sftp::run(channel.into_stream(), sftp).await;
+            sftp::run(channel.into_stream(), sftp, Some(done_tx)).await;
         } else {
             log::warn!("unsupported subsystem: {name}");
             session.channel_failure(channel_id)?;
@@ -329,7 +375,6 @@ impl Handler for ClientHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         if !self.pty_allowed {
-            self.pending_channels.remove(&channel_id);
             session.channel_failure(channel_id)?;
             return Ok(());
         }
@@ -338,44 +383,8 @@ impl Handler for ClientHandler {
         };
 
         let requested = self.requested_ptys.remove(&channel_id);
-        let size = clamp_pty_size(
-            requested
-                .as_ref()
-                .map(|pty| pty.size)
-                .unwrap_or(DEFAULT_PTY_SIZE),
-        );
-        let term = requested.map(|pty| pty.term).unwrap_or_default();
-
-        let SpawnedPtyShell { master, child } = match session::spawn_pty_shell(size, &term).await {
-            Ok(spawned) => spawned,
-            Err(()) => {
-                let _ = session.channel_failure(channel_id);
-                return Ok(());
-            }
-        };
-
-        self.pty_masters
-            .lock()
+        self.spawn_pty_session(channel_id, channel, requested, None, session)
             .await
-            .insert(channel_id, Arc::clone(&master));
-
-        session.channel_success(channel_id)?;
-
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(IO_CHUNKS);
-        self.shell_inputs.lock().await.insert(channel_id, tx);
-
-        let handle = session.handle();
-        let shell_inputs = Arc::clone(&self.shell_inputs);
-        let pty_masters = Arc::clone(&self.pty_masters);
-
-        tokio::spawn(async move {
-            let exit_code = session::run_pty_shell(channel, rx, master, child).await;
-            shell_inputs.lock().await.remove(&channel_id);
-            pty_masters.lock().await.remove(&channel_id);
-            finish_session_channel(handle, channel_id, exit_code).await;
-        });
-
-        Ok(())
     }
 }
 
@@ -396,13 +405,22 @@ impl russh::server::Server for SshServer {
             config: Arc::clone(&self.config),
             pending_channels: HashMap::new(),
             requested_ptys: HashMap::new(),
-            shell_inputs: Arc::new(Mutex::new(HashMap::new())),
             pty_masters: Arc::new(Mutex::new(HashMap::new())),
             pty_allowed: false,
         }
     }
 
     fn handle_session_error(&mut self, error: <Self::Handler as Handler>::Error) {
-        log::warn!("Session error: {error:?}");
+        match &error {
+            russh::Error::IO(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                log::debug!("Client disconnected: {error:?}");
+            }
+            _ => log::warn!("Session error: {error:?}"),
+        }
     }
 }

@@ -20,6 +20,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 const OK: u8 = 0;
 const WARN: u8 = 1;
 const ERR: u8 = 2;
+const MAX_CONTROL_LINE_LEN: usize = 64 * 1024;
 
 /// Parsed `scp` command line coming from an `exec` request.
 #[derive(Debug, Clone)]
@@ -48,7 +49,7 @@ pub fn parse_scp_command(command: &str) -> Option<ScpCommand> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(first.as_str());
-    if base != "scp" {
+    if base != "scp" && !base.eq_ignore_ascii_case("scp.exe") {
         return None;
     }
 
@@ -57,28 +58,32 @@ pub fn parse_scp_command(command: &str) -> Option<ScpCommand> {
     let mut recursive = false;
     let mut directory = false;
     let mut path: Option<PathBuf> = None;
+    let mut after_double_dash = false;
 
     for arg in iter {
-        if arg == "--" {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
             continue;
         }
-        if let Some(flags) = arg.strip_prefix('-') {
-            // A bundle of single-char flags, e.g. "-rt", "-f", "-pr".
-            for c in flags.chars() {
-                match c {
-                    'f' => source = true,
-                    't' => sink = true,
-                    'r' => recursive = true,
-                    'd' => directory = true,
-                    // Silently ignore the other transfer-tuning flags that the
-                    // OpenSSH client may pass (-p, -v, -q, -B, etc.).
-                    _ => {}
+        if !after_double_dash {
+            if let Some(flags) = arg.strip_prefix('-') {
+                // A bundle of single-char flags, e.g. "-rt", "-f", "-pr".
+                for c in flags.chars() {
+                    match c {
+                        'f' => source = true,
+                        't' => sink = true,
+                        'r' => recursive = true,
+                        'd' => directory = true,
+                        // Silently ignore the other transfer-tuning flags that the
+                        // OpenSSH client may pass (-p, -v, -q, -B, etc.).
+                        _ => {}
+                    }
                 }
+                continue;
             }
-        } else {
-            // Last non-flag operand is the path.
-            path = Some(PathBuf::from(arg));
         }
+        // Last non-flag operand is the path.
+        path = Some(PathBuf::from(arg));
     }
 
     Some(ScpCommand {
@@ -126,10 +131,19 @@ async fn read_line<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<String> {
     loop {
         let n = r.read(&mut byte).await?;
         if n == 0 {
-            break;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF reading scp line",
+            ));
         }
         if byte[0] == b'\n' {
             break;
+        }
+        if buf.len() >= MAX_CONTROL_LINE_LEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "scp control line exceeds maximum length",
+            ));
         }
         buf.push(byte[0]);
     }
@@ -162,10 +176,33 @@ struct CdEntry {
     name: String,
 }
 
+fn validate_entry_name(name: &str) -> std::io::Result<()> {
+    use std::path::Component;
+
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(['\0', '\n', '\r'])
+    {
+        return Err(io_err("invalid scp entry name"));
+    }
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(io_err("invalid scp entry name")),
+    }
+}
+
 fn parse_cd_line(line: &str) -> Option<CdEntry> {
     // Format: "<octal-mode> <size> <name>", e.g. "0644 1234 hello.txt".
+    // Mode is validated but not applied on disk for cross-platform simplicity.
     let mut parts = line.splitn(3, ' ');
-    let _mode = parts.next()?;
+    let mode = parts.next()?;
+    if mode.is_empty() || mode.len() > 5 || u32::from_str_radix(mode, 8).is_err() {
+        return None;
+    }
     let size_str = parts.next()?;
     let name = parts.next()?.to_string();
     let size = size_str.parse::<u64>().ok()?;
@@ -199,7 +236,10 @@ async fn drain<R: AsyncRead + Unpin>(r: &mut R, mut n: u64) -> std::io::Result<(
         let want = n.min(buf.len() as u64) as usize;
         let got = r.read(&mut buf[..want]).await?;
         if got == 0 {
-            break;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while draining scp file body",
+            ));
         }
         n -= got as u64;
     }
@@ -212,20 +252,16 @@ async fn receive_file<S>(stream: &mut S, dest: &Path, size: u64) -> std::io::Res
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
-    }
-
     let mut file = match tokio::fs::File::create(dest).await {
         Ok(f) => f,
         Err(e) => {
             // Still drain the bytes so the protocol stays in sync.
             drain(stream, size).await?;
-            // consume trailing status byte
+            // Consume trailing status byte (and error text if client reported WARN/ERR).
             let mut b = [0u8; 1];
-            let _ = stream.read_exact(&mut b).await;
+            if stream.read_exact(&mut b).await.is_ok() && matches!(b[0], WARN | ERR) {
+                let _ = read_line(stream).await;
+            }
             send_error(stream, &format!("create failed: {e}"), false).await?;
             return Ok(());
         }
@@ -248,7 +284,12 @@ where
     let mut status = [0u8; 1];
     stream.read_exact(&mut status).await?;
     if status[0] != OK {
-        let msg = read_line(stream).await?;
+        let _ = tokio::fs::remove_file(dest).await;
+        let msg = if matches!(status[0], WARN | ERR) {
+            read_line(stream).await?
+        } else {
+            format!("unexpected status byte 0x{:02x}", status[0])
+        };
         send_error(stream, &format!("transfer error: {msg}"), false).await?;
         return Ok(());
     }
@@ -302,13 +343,19 @@ where
                     }
                 };
 
+                if validate_entry_name(&entry.name).is_err() {
+                    send_error(stream, "invalid entry name", true).await?;
+                    return Err(io_err("invalid scp entry name"));
+                }
+
                 // Compute destination path for this entry.
                 let dest = current_dest(&target, &dir_stack, &entry.name).await;
 
                 if first[0] == b'D' {
                     // Enter directory.
                     if let Err(e) = tokio::fs::create_dir_all(&dest).await {
-                        send_error(stream, &format!("mkdir failed: {e}"), false).await?;
+                        send_error(stream, &format!("mkdir failed: {e}"), true).await?;
+                        return Err(e);
                     }
                     dir_stack.push(dest);
                     send_ok(stream).await?;
@@ -321,7 +368,10 @@ where
             b'E' => {
                 // Leave the current directory.
                 let _ = read_line(stream).await?; // consume the rest (just "\n")
-                dir_stack.pop();
+                if dir_stack.pop().is_none() {
+                    send_error(stream, "unexpected E", true).await?;
+                    return Err(io_err("unexpected E outside directory"));
+                }
                 send_ok(stream).await?;
             }
             b'T' => {
@@ -339,6 +389,10 @@ where
         }
     }
 
+    if !dir_stack.is_empty() {
+        return Err(io_err("unexpected EOF before closing all directories"));
+    }
+
     Ok(())
 }
 
@@ -351,6 +405,10 @@ async fn send_file<S>(stream: &mut S, path: &Path, name: &str, size: u64) -> std
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if name.contains(['\n', '\r', '\0']) {
+        return Err(io_err("invalid filename for scp header"));
+    }
+
     let mut file = match tokio::fs::File::open(path).await {
         Ok(f) => f,
         Err(e) => {
@@ -368,19 +426,34 @@ where
     // File body.
     let mut remaining = size;
     let mut buf = vec![0u8; 32 * 1024];
+    let mut shrank = false;
     while remaining > 0 {
         let want = remaining.min(buf.len() as u64) as usize;
         let n = file.read(&mut buf[..want]).await?;
         if n == 0 {
-            break;
+            // Keep wire framing intact if the file shrank mid-transfer.
+            shrank = true;
+            buf[..want].fill(0);
+            stream.write_all(&buf[..want]).await?;
+            remaining -= want as u64;
+            continue;
         }
         stream.write_all(&buf[..n]).await?;
         remaining -= n as u64;
     }
     stream.flush().await?;
 
-    // Trailing OK byte to signal end of file body.
-    send_ok(stream).await?;
+    if shrank {
+        send_error(
+            stream,
+            &format!("{}: file shrank during transfer", path.display()),
+            false,
+        )
+        .await?;
+    } else {
+        // Trailing OK byte to signal end of file body.
+        send_ok(stream).await?;
+    }
     // Read the client's acknowledgement.
     read_reply(stream).await?;
     Ok(())
@@ -397,9 +470,10 @@ where
     Box::pin(async move {
         let dir_name = dir
             .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("dir")
-            .to_string();
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "dir".to_string());
+        validate_entry_name(&dir_name)?;
 
         // D<mode> 0 <name>
         let header = format!("D0755 0 {dir_name}\n");
@@ -410,7 +484,10 @@ where
         let mut entries = tokio::fs::read_dir(dir).await?;
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
-            let meta = entry.metadata().await?;
+            // Use symlink_metadata to avoid broken-symlink aborts and symlink loops.
+            let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+                continue;
+            };
             let name = entry.file_name().to_string_lossy().into_owned();
             if meta.is_dir() {
                 send_dir(stream, &path).await?;
@@ -465,4 +542,37 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_cd_line, parse_scp_command, validate_entry_name};
+
+    #[test]
+    fn parse_scp_supports_windows_exe_and_double_dash() {
+        let cmd = parse_scp_command("scp.exe -rt -- -leading-dash").unwrap();
+        assert!(cmd.sink);
+        assert!(cmd.recursive);
+        assert_eq!(cmd.path, std::path::PathBuf::from("-leading-dash"));
+    }
+
+    #[test]
+    fn validate_entry_name_rejects_traversal_and_separators() {
+        assert!(validate_entry_name("hello.txt").is_ok());
+        assert!(validate_entry_name(".").is_err());
+        assert!(validate_entry_name("..").is_err());
+        assert!(validate_entry_name("../evil").is_err());
+        assert!(validate_entry_name("sub/file").is_err());
+        assert!(validate_entry_name(r"sub\file").is_err());
+        assert!(validate_entry_name("").is_err());
+        assert!(validate_entry_name("bad\nname").is_err());
+    }
+
+    #[test]
+    fn parse_cd_line_validates_octal_mode() {
+        assert!(parse_cd_line("0644 12 hello.txt").is_some());
+        assert!(parse_cd_line("0755 0 dir").is_some());
+        assert!(parse_cd_line("9999 12 bad_octal.txt").is_none());
+        assert!(parse_cd_line(" 12 empty_mode.txt").is_none());
+    }
 }

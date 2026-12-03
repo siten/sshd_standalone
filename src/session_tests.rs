@@ -1271,6 +1271,7 @@ async fn sftp_canonicalize_and_another_session_works() -> Result<()> {
     let session = connect(server.addr).await?;
     let channel = session.channel_open_session().await?;
     channel.request_subsystem(true, "sftp").await?;
+    let mut exit_status = None;
     let sftp = russh_sftp::client::SftpSession::new(channel.into_stream()).await?;
     let path = sftp.canonicalize(".").await?;
     assert!(!path.is_empty(), "realpath returned an empty path");
@@ -1286,6 +1287,23 @@ async fn sftp_canonicalize_and_another_session_works() -> Result<()> {
     let downloaded = sftp.read(&remote_path).await?;
     assert_eq!(downloaded, payload);
     sftp.close().await?;
+
+    // Verify a fresh SFTP channel reports exit status 0 when the client sends EOF.
+    let mut exit_channel = session.channel_open_session().await?;
+    exit_channel.request_subsystem(true, "sftp").await?;
+    exit_channel.eof().await?;
+    while let Some(msg) = tokio::time::timeout(COMMAND_TIMEOUT, exit_channel.wait()).await? {
+        match msg {
+            russh::ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+            russh::ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        exit_status,
+        Some(0),
+        "SFTP subsystem should exit with status 0"
+    );
 
     let output = exec(&session, "echo hello-from-server").await?;
     assert_eq!(output.code, 0, "{}", output.summary());

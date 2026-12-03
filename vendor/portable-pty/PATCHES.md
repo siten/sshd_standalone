@@ -15,6 +15,8 @@ build checks:
 - `mod.rs`: share child process handles with cleanup, avoiding PID reuse races.
 - `shutdown_tests.rs`: real backpressure, retained clones, failed startup,
   repeated close, process/thread/handle checks, and Drop fallback coverage.
+- `lib.rs`: on Unix, map signal-terminated `std::process::ExitStatus` values
+  to `128 + signal` (instead of `1`) in `From<std::process::ExitStatus>`.
 - `Cargo.toml`: enable the existing winapi dependency's I/O cancellation and
   process/thread snapshot modules.
 
@@ -22,7 +24,7 @@ build checks:
 `shutdown_handle()` also allows observing Drop-initiated cleanup. Success from
 `try_wait()` / `wait_timeout()` requires all milestones and both worker joins.
 
-Unix sources and interfaces are unchanged. Windows API caveat: older inbox
+Windows API caveat: older inbox
 ConPTY leaks one internal conhost process handle per close
 ([terminal#17903](https://github.com/microsoft/terminal/issues/17903)). Resource
 tests explicitly allow this OS residual while rejecting accumulating pipe

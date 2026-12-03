@@ -23,12 +23,41 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt
 
 const MAX_READ_LEN: usize = 256 * 1024;
 const READDIR_BATCH_SIZE: usize = 128;
+const MAX_OPEN_HANDLES: usize = 1024;
 
 // ---------------------------------------------------------------------------
 // Stream adapter and status helpers
 // ---------------------------------------------------------------------------
 
-struct DisconnectAsEof<S>(S);
+struct DisconnectAsEof<S> {
+    inner: Option<S>,
+    on_drop: Option<tokio::sync::oneshot::Sender<S>>,
+}
+
+impl<S> DisconnectAsEof<S> {
+    fn new(inner: S, on_drop: Option<tokio::sync::oneshot::Sender<S>>) -> Self {
+        Self {
+            inner: Some(inner),
+            on_drop,
+        }
+    }
+
+    fn inner_mut(&mut self) -> &mut S {
+        self.inner
+            .as_mut()
+            .expect("DisconnectAsEof used after drop")
+    }
+}
+
+impl<S> Drop for DisconnectAsEof<S> {
+    fn drop(&mut self) {
+        // Move the stream to the finisher task so `exit-status` is sent before
+        // `ChannelStream::drop` queues a competing `Close`.
+        if let (Some(inner), Some(tx)) = (self.inner.take(), self.on_drop.take()) {
+            let _ = tx.send(inner);
+        }
+    }
+}
 
 impl<S: AsyncRead + Unpin> AsyncRead for DisconnectAsEof<S> {
     fn poll_read(
@@ -36,7 +65,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for DisconnectAsEof<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match Pin::new(&mut self.get_mut().0).poll_read(cx, buf) {
+        match Pin::new(self.get_mut().inner_mut()).poll_read(cx, buf) {
             Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "SFTP SSH channel closed",
@@ -52,7 +81,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for DisconnectAsEof<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match Pin::new(&mut self.get_mut().0).poll_write(cx, buf) {
+        match Pin::new(self.get_mut().inner_mut()).poll_write(cx, buf) {
             Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "SFTP SSH channel closed",
@@ -62,7 +91,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for DisconnectAsEof<S> {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match Pin::new(&mut self.get_mut().0).poll_flush(cx) {
+        match Pin::new(self.get_mut().inner_mut()).poll_flush(cx) {
             Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "SFTP SSH channel closed",
@@ -72,7 +101,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for DisconnectAsEof<S> {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match Pin::new(&mut self.get_mut().0).poll_shutdown(cx) {
+        match Pin::new(self.get_mut().inner_mut()).poll_shutdown(cx) {
             Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "SFTP SSH channel closed",
@@ -107,13 +136,61 @@ fn meta_to_attrs(meta: &std::fs::Metadata) -> FileAttributes {
     FileAttributes::from(meta)
 }
 
+/// Stat one readdir batch away from the runtime. `symlink_metadata` does not
+/// follow links, matching `DirEntry::metadata`. A failed stat still returns the
+/// name, with empty attributes.
+fn stat_dir_entries(entries: Vec<(String, PathBuf)>) -> Vec<File> {
+    entries
+        .into_iter()
+        .map(|(name, path)| {
+            let attrs = std::fs::symlink_metadata(&path)
+                .map(|meta| meta_to_attrs(&meta))
+                .unwrap_or_else(|_| FileAttributes::default());
+            File::new(name, attrs)
+        })
+        .collect()
+}
+
+fn normalize_sftp_path(raw: &str) -> &str {
+    if raw.is_empty() {
+        return ".";
+    }
+    #[cfg(windows)]
+    if let Some(rest) = raw.strip_prefix('/') {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest;
+        }
+    }
+    raw
+}
+
+fn resolve_realpath(raw: &str) -> PathBuf {
+    let normalized = normalize_sftp_path(raw);
+    if let Ok(resolved) = std::fs::canonicalize(normalized) {
+        return resolved;
+    }
+    let p = Path::new(normalized);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(p)
+    }
+}
+
 /// Render a path as a forward-slash string. On Windows, canonicalize() yields
 /// a `\\?\C:\...` extended-length path; strip the prefix and normalize slashes
 /// so SFTP clients see a clean path.
 fn path_to_string(p: &Path) -> String {
     let s = p.to_string_lossy();
-    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    let s = s.replace('\\', "/");
+    let owned = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!("//{unc}")
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    };
+    let s = owned.replace('\\', "/");
     if s.is_empty() {
         "/".to_string()
     } else {
@@ -128,6 +205,25 @@ fn path_to_string(p: &Path) -> String {
 /// One open regular file, tracked by its handle id.
 struct OpenFile {
     file: tokio::fs::File,
+    /// Cursor after the last successful seek, read, or write.
+    /// `None` forces the next request to seek.
+    offset: Option<u64>,
+    /// True when opened with `OpenFlags::APPEND`, where OS writes ignore seek.
+    append: bool,
+}
+
+impl OpenFile {
+    async fn seek_to(&mut self, offset: u64) -> io::Result<()> {
+        if self.offset == Some(offset) {
+            return Ok(());
+        }
+        if let Err(error) = self.file.seek(io::SeekFrom::Start(offset)).await {
+            self.offset = None;
+            return Err(error);
+        }
+        self.offset = Some(offset);
+        Ok(())
+    }
 }
 
 /// One opened directory stream, yielded in bounded batches by `readdir`.
@@ -135,6 +231,7 @@ struct OpenDir {
     path: PathBuf,
     reader: tokio::fs::ReadDir,
     pending_dots: Vec<File>,
+    pending_error: Option<StatusCode>,
     exhausted: bool,
 }
 
@@ -193,25 +290,17 @@ impl russh_sftp::server::Handler for SftpSession {
         // Resolve the requested path to an absolute, canonical path. The
         // OpenSSH client sends "." initially and relies on the answer to set
         // the remote working directory.
-        let p = if path.is_empty() {
+        let requested = if path.is_empty() {
             ".".to_string()
         } else {
             path
         };
-        let resolved = match tokio::fs::canonicalize(&p).await {
-            Ok(resolved) => resolved,
-            Err(_) => {
-                // If it doesn't exist yet, fall back to an absolute (lexical) path.
-                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-                if Path::new(&p).is_absolute() {
-                    PathBuf::from(&p)
-                } else {
-                    cwd.join(&p)
-                }
-            }
-        };
+        let lookup = requested.clone();
+        let resolved = tokio::task::spawn_blocking(move || resolve_realpath(&lookup))
+            .await
+            .map_err(|_| StatusCode::Failure)?;
         let name = path_to_string(&resolved);
-        log::info!("sftp realpath: {p} -> {name}");
+        log::info!("sftp realpath: {requested} -> {name}");
         Ok(Name {
             id,
             files: vec![File::dummy(name)],
@@ -219,7 +308,7 @@ impl russh_sftp::server::Handler for SftpSession {
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        let meta = tokio::fs::metadata(&path)
+        let meta = tokio::fs::metadata(normalize_sftp_path(&path))
             .await
             .map_err(|e| io_to_status(&e))?;
         Ok(Attrs {
@@ -229,7 +318,7 @@ impl russh_sftp::server::Handler for SftpSession {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        let meta = tokio::fs::symlink_metadata(&path)
+        let meta = tokio::fs::symlink_metadata(normalize_sftp_path(&path))
             .await
             .map_err(|e| io_to_status(&e))?;
         Ok(Attrs {
@@ -254,18 +343,29 @@ impl russh_sftp::server::Handler for SftpSession {
         pflags: OpenFlags,
         _attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
+        if self.files.len() + self.dirs.len() >= MAX_OPEN_HANDLES {
+            return Err(StatusCode::Failure);
+        }
         // Translate SFTP open flags into std OpenOptions (the crate provides a
         // direct conversion), then open asynchronously with Tokio.
+        let append = pflags.contains(OpenFlags::APPEND);
         let std_opts: std::fs::OpenOptions = pflags.into();
         let file = tokio::fs::OpenOptions::from(std_opts)
-            .open(&filename)
+            .open(normalize_sftp_path(&filename))
             .await
             .map_err(|e| {
                 log::warn!("sftp open {filename} failed: {e}");
                 io_to_status(&e)
             })?;
         let handle = self.new_handle("file");
-        self.files.insert(handle.clone(), OpenFile { file });
+        self.files.insert(
+            handle.clone(),
+            OpenFile {
+                file,
+                offset: Some(0),
+                append,
+            },
+        );
         log::info!("sftp open: {filename} (flags {pflags:?}) -> {handle}");
         Ok(Handle { id, handle })
     }
@@ -278,17 +378,26 @@ impl russh_sftp::server::Handler for SftpSession {
         len: u32,
     ) -> Result<Data, Self::Error> {
         let of = self.files.get_mut(&handle).ok_or(StatusCode::Failure)?;
-        of.file
-            .seek(io::SeekFrom::Start(offset))
-            .await
-            .map_err(|e| io_to_status(&e))?;
-        let mut buf = vec![0u8; (len as usize).min(MAX_READ_LEN)];
-        let n = of.file.read(&mut buf).await.map_err(|e| io_to_status(&e))?;
+        if len == 0 {
+            return Ok(Data {
+                id,
+                data: Vec::new(),
+            });
+        }
+        of.seek_to(offset).await.map_err(|e| io_to_status(&e))?;
+        let mut buf = Vec::with_capacity((len as usize).min(MAX_READ_LEN));
+        let n = match of.file.read_buf(&mut buf).await {
+            Ok(n) => n,
+            Err(error) => {
+                of.offset = None;
+                return Err(io_to_status(&error));
+            }
+        };
         if n == 0 {
             // End of file: SFTP signals this with an EOF status.
             return Err(StatusCode::Eof);
         }
-        buf.truncate(n);
+        of.offset = offset.checked_add(n as u64);
         Ok(Data { id, data: buf })
     }
 
@@ -300,14 +409,16 @@ impl russh_sftp::server::Handler for SftpSession {
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
         let of = self.files.get_mut(&handle).ok_or(StatusCode::Failure)?;
-        of.file
-            .seek(io::SeekFrom::Start(offset))
-            .await
-            .map_err(|e| io_to_status(&e))?;
-        of.file
-            .write_all(&data)
-            .await
-            .map_err(|e| io_to_status(&e))?;
+        of.seek_to(offset).await.map_err(|e| io_to_status(&e))?;
+        if let Err(error) = of.file.write_all(&data).await {
+            of.offset = None;
+            return Err(io_to_status(&error));
+        }
+        of.offset = if of.append {
+            None
+        } else {
+            offset.checked_add(data.len() as u64)
+        };
         Ok(ok_status(id))
     }
 
@@ -320,14 +431,18 @@ impl russh_sftp::server::Handler for SftpSession {
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
-        let meta = tokio::fs::metadata(&path)
+        if self.files.len() + self.dirs.len() >= MAX_OPEN_HANDLES {
+            return Err(StatusCode::Failure);
+        }
+        let normalized = normalize_sftp_path(&path);
+        let meta = tokio::fs::metadata(normalized)
             .await
             .map_err(|e| io_to_status(&e))?;
         if !meta.is_dir() {
             return Err(StatusCode::NoSuchFile);
         }
 
-        let dir_path = PathBuf::from(&path);
+        let dir_path = PathBuf::from(normalized);
         let reader = tokio::fs::read_dir(&dir_path)
             .await
             .map_err(|e| io_to_status(&e))?;
@@ -335,6 +450,11 @@ impl russh_sftp::server::Handler for SftpSession {
         let mut pending_dots = Vec::new();
         pending_dots.push(File::new(".", meta_to_attrs(&meta)));
         if let Some(parent) = dir_path.parent() {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new("..")
+            } else {
+                parent
+            };
             if let Ok(m) = tokio::fs::metadata(parent).await {
                 pending_dots.push(File::new("..", meta_to_attrs(&m)));
             }
@@ -347,6 +467,7 @@ impl russh_sftp::server::Handler for SftpSession {
                 path: dir_path,
                 reader,
                 pending_dots,
+                pending_error: None,
                 exhausted: false,
             },
         );
@@ -356,6 +477,9 @@ impl russh_sftp::server::Handler for SftpSession {
 
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
         let dir = self.dirs.get_mut(&handle).ok_or(StatusCode::Failure)?;
+        if let Some(err) = dir.pending_error.take() {
+            return Err(err);
+        }
         if dir.exhausted && dir.pending_dots.is_empty() {
             return Err(StatusCode::Eof);
         }
@@ -365,21 +489,29 @@ impl russh_sftp::server::Handler for SftpSession {
             files.push(dir.pending_dots.remove(0));
         }
 
-        while !dir.exhausted && files.len() < READDIR_BATCH_SIZE {
+        let mut pending = Vec::new();
+        while !dir.exhausted && files.len() + pending.len() < READDIR_BATCH_SIZE {
             match dir.reader.next_entry().await {
                 Ok(Some(entry)) => {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    let attrs = match entry.metadata().await {
-                        Ok(m) => meta_to_attrs(&m),
-                        Err(_) => FileAttributes::default(),
-                    };
-                    files.push(File::new(name, attrs));
+                    pending.push((name, entry.path()));
                 }
-                Ok(None) => {
-                    dir.exhausted = true;
+                Ok(None) => dir.exhausted = true,
+                Err(e) => {
+                    let status = io_to_status(&e);
+                    if files.is_empty() && pending.is_empty() {
+                        return Err(status);
+                    }
+                    dir.pending_error = Some(status);
+                    break;
                 }
-                Err(e) => return Err(io_to_status(&e)),
             }
+        }
+        if !pending.is_empty() {
+            let stat = tokio::task::spawn_blocking(move || stat_dir_entries(pending))
+                .await
+                .map_err(|_| StatusCode::Failure)?;
+            files.extend(stat);
         }
 
         if files.is_empty() {
@@ -395,7 +527,7 @@ impl russh_sftp::server::Handler for SftpSession {
     }
 
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
-        tokio::fs::remove_file(&filename)
+        tokio::fs::remove_file(normalize_sftp_path(&filename))
             .await
             .map_err(|e| io_to_status(&e))?;
         Ok(ok_status(id))
@@ -407,14 +539,14 @@ impl russh_sftp::server::Handler for SftpSession {
         path: String,
         _attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
-        tokio::fs::create_dir_all(&path)
+        tokio::fs::create_dir(normalize_sftp_path(&path))
             .await
             .map_err(|e| io_to_status(&e))?;
         Ok(ok_status(id))
     }
 
     async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
-        tokio::fs::remove_dir(&path)
+        tokio::fs::remove_dir(normalize_sftp_path(&path))
             .await
             .map_err(|e| io_to_status(&e))?;
         Ok(ok_status(id))
@@ -426,7 +558,7 @@ impl russh_sftp::server::Handler for SftpSession {
         oldpath: String,
         newpath: String,
     ) -> Result<Status, Self::Error> {
-        tokio::fs::rename(&oldpath, &newpath)
+        tokio::fs::rename(normalize_sftp_path(&oldpath), normalize_sftp_path(&newpath))
             .await
             .map_err(|e| io_to_status(&e))?;
         Ok(ok_status(id))
@@ -435,20 +567,38 @@ impl russh_sftp::server::Handler for SftpSession {
     async fn setstat(
         &mut self,
         id: u32,
-        _path: String,
-        _attrs: FileAttributes,
+        path: String,
+        attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
-        // Accept attribute changes (permissions/times) as a no-op so that
-        // `scp` (which sends a setstat after upload) succeeds.
+        // Intentionally ignore permissions/uid/gid/timestamps so cross-platform
+        // `scp`/`sftp` uploads succeed without requiring POSIX attrs on Windows.
+        let normalized = normalize_sftp_path(&path);
+        if let Some(size) = attrs.size {
+            let file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(normalized)
+                .await
+                .map_err(|e| io_to_status(&e))?;
+            file.set_len(size).await.map_err(|e| io_to_status(&e))?;
+        } else {
+            tokio::fs::metadata(normalized)
+                .await
+                .map_err(|e| io_to_status(&e))?;
+        }
         Ok(ok_status(id))
     }
 
     async fn fsetstat(
         &mut self,
         id: u32,
-        _handle: String,
-        _attrs: FileAttributes,
+        handle: String,
+        attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
+        let of = self.files.get_mut(&handle).ok_or(StatusCode::Failure)?;
+        if let Some(size) = attrs.size {
+            of.file.set_len(size).await.map_err(|e| io_to_status(&e))?;
+            of.offset = None;
+        }
         Ok(ok_status(id))
     }
 }
@@ -459,11 +609,14 @@ impl russh_sftp::server::Handler for SftpSession {
 /// reset SSH connection therefore makes its detached server task spin forever
 /// and repeatedly log the same error. Treating stream errors as EOF lets that
 /// task terminate and drop the channel cleanly.
-pub async fn run<S>(stream: S, session: SftpSession)
-where
+pub async fn run<S>(
+    stream: S,
+    session: SftpSession,
+    on_done: Option<tokio::sync::oneshot::Sender<S>>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    russh_sftp::server::run(DisconnectAsEof(stream), session).await;
+    russh_sftp::server::run(DisconnectAsEof::new(stream, on_done), session).await;
 }
 
 #[cfg(test)]
@@ -594,7 +747,7 @@ mod tests {
             // Yield often enough that the runtime can finish the sleep and see
             // `stop` when the wrapper is not installed. The first read stays
             // ready so a working wrapper exits with a count of one.
-            if n > 0 && n % 64 == 0 {
+            if n > 0 && n.is_multiple_of(64) {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
@@ -626,16 +779,16 @@ mod tests {
     }
 
     async fn assert_rewritten(kind: io::ErrorKind) {
-        let mut stream = super::DisconnectAsEof(FailIo { kind });
+        let mut stream = super::DisconnectAsEof::new(FailIo { kind }, None);
         assert_closed(stream.read(&mut [0u8; 4]).await.expect_err("read"));
 
-        let mut stream = super::DisconnectAsEof(FailIo { kind });
+        let mut stream = super::DisconnectAsEof::new(FailIo { kind }, None);
         assert_closed(stream.write(&[1, 2, 3]).await.expect_err("write"));
 
-        let mut stream = super::DisconnectAsEof(FailIo { kind });
+        let mut stream = super::DisconnectAsEof::new(FailIo { kind }, None);
         assert_closed(stream.flush().await.expect_err("flush"));
 
-        let mut stream = super::DisconnectAsEof(FailIo { kind });
+        let mut stream = super::DisconnectAsEof::new(FailIo { kind }, None);
         assert_closed(stream.shutdown().await.expect_err("shutdown"));
     }
 
@@ -655,10 +808,13 @@ mod tests {
     /// Successful IO, including a zero-byte read, is passed through unchanged.
     #[tokio::test]
     async fn disconnect_as_eof_passes_successful_io() {
-        let mut stream = super::DisconnectAsEof(OkIo {
-            chunk: b"ok",
-            read: false,
-        });
+        let mut stream = super::DisconnectAsEof::new(
+            OkIo {
+                chunk: b"ok",
+                read: false,
+            },
+            None,
+        );
         let mut buf = [0u8; 4];
         let n = stream.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"ok");
@@ -693,6 +849,7 @@ mod tests {
                             stop: stop_task,
                         },
                         super::SftpSession::default(),
+                        None,
                     )
                     .await;
                     tokio::time::sleep(Duration::from_millis(150)).await;
