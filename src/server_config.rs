@@ -13,6 +13,8 @@ use russh::keys::{Certificate, HashAlg, PublicKey};
 use russh::{MethodKind, MethodSet};
 use subtle::ConstantTimeEq;
 
+use crate::mesh::MeshConfig;
+
 pub const DEFAULT_LISTEN_HOSTS: [&str; 2] = ["0.0.0.0", "::"];
 pub const DEFAULT_LISTEN_PORT: u16 = 2222;
 pub const DEFAULT_USER: &str = "admin";
@@ -37,6 +39,7 @@ pub struct ParsedConfig {
     pub host: Option<String>,
     pub port: Option<u16>,
     pub host_key: Option<PathBuf>,
+    pub mesh: MeshConfig,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,6 +47,7 @@ enum Section {
     PublicKeys,
     Certificates,
     Passwords,
+    EasyTier,
 }
 
 // ---------------------------------------------------------------------------
@@ -200,6 +204,55 @@ fn apply_listen_setting(
     Ok(())
 }
 
+fn parse_bool(value: &str) -> Result<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => bail!("expected boolean (true/false), got \"{value}\""),
+    }
+}
+
+fn apply_easytier_setting(
+    mesh: &mut MeshConfig,
+    base: &Path,
+    path: &Path,
+    line_number: usize,
+    line: &str,
+) -> Result<()> {
+    let Some((key, raw)) = line.split_once('=') else {
+        bail!(
+            "{}:{line_number}: invalid [easytier] entry; expected key = value",
+            path.display()
+        );
+    };
+    let key = key.trim();
+    let value = parse_value(strip_inline_comment(raw.trim()).trim()).with_context(|| {
+        format!(
+            "{}:{line_number}: invalid value for [easytier].{key}",
+            path.display()
+        )
+    })?;
+    if value.is_empty() {
+        bail!("{}:{line_number}: [easytier].{key} is empty", path.display());
+    }
+    match key {
+        "enabled" => mesh.enabled = Some(parse_bool(&value)?),
+        "config" => mesh.config_file = Some(resolve_path(base, &value)),
+        "network" => mesh.network_name = Some(value),
+        "secret" => mesh.network_secret = Some(value),
+        "ip" => mesh.ipv4 = Some(value),
+        "dhcp" => mesh.dhcp = parse_bool(&value)?,
+        "hostname" => mesh.hostname = Some(value),
+        "peer" => mesh.peers.push(value),
+        "no-tun" => mesh.no_tun = parse_bool(&value)?,
+        other => bail!(
+            "{}:{line_number}: unknown [easytier] key \"{other}\"",
+            path.display()
+        ),
+    }
+    Ok(())
+}
+
 fn parse_config(text: &str, path: &Path) -> Result<ParsedConfig> {
     let mut config = ParsedConfig {
         auth: ServerConfig {
@@ -210,10 +263,11 @@ fn parse_config(text: &str, path: &Path) -> Result<ParsedConfig> {
         host: None,
         port: None,
         host_key: None,
+        mesh: MeshConfig::default(),
     };
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     let mut section: Option<Section> = None;
-    let mut seen = [false; 3];
+    let mut seen = [false; 4];
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     for (index, raw) in text.lines().enumerate() {
         let line_number = index + 1;
@@ -226,6 +280,7 @@ fn parse_config(text: &str, path: &Path) -> Result<ParsedConfig> {
                 "public_keys" => Section::PublicKeys,
                 "certificates" => Section::Certificates,
                 "passwords" => Section::Passwords,
+                "easytier" => Section::EasyTier,
                 other => bail!(
                     "{}:{line_number}: unknown section [{other}]",
                     path.display()
@@ -272,6 +327,9 @@ fn parse_config(text: &str, path: &Path) -> Result<ParsedConfig> {
                     );
                 }
                 config.auth.passwords.push(PasswordLogin { user, password });
+            }
+            Some(Section::EasyTier) => {
+                apply_easytier_setting(&mut config.mesh, base, path, line_number, line)?;
             }
         }
     }
@@ -452,6 +510,14 @@ pub struct Cli {
     pub password: Option<String>,
     pub host_key: Option<PathBuf>,
     pub config: Option<PathBuf>,
+    pub et_config: Option<PathBuf>,
+    pub et_network: Option<String>,
+    pub et_secret: Option<String>,
+    pub et_ip: Option<String>,
+    pub et_dhcp: bool,
+    pub et_hostname: Option<String>,
+    pub et_peers: Vec<String>,
+    pub et_tun: bool,
 }
 
 pub enum CliCommand {
@@ -459,7 +525,8 @@ pub enum CliCommand {
     Run(Cli),
 }
 
-pub const HELP: &str = r#"Usage: sshd_standalone [--host HOST] [--port 2222] [--user admin] [--password admpass] [--host-key PATH] [--config PATH]
+pub const HELP: &str = r#"Usage: sshd_mesh [--host HOST] [--port 2222] [--user admin] [--password admpass] [--host-key PATH] [--config PATH]
+                     [--et-config PATH] [--et-network NAME] [--et-secret SECRET] [--et-ip IP] [--et-dhcp] [--et-hostname NAME] [--et-peer URI]... [--et-tun]
 
 --config selects a config file explicitly. Without it, a server.conf beside the
 executable is loaded when present. With a config file, its host, port, host-key,
@@ -467,8 +534,9 @@ and login settings are used. Configured listen fields override matching flags;
 omitted listen fields fall back to command-line values and then defaults.
 Authentication is file-only when a config is loaded; --user and --password are
 ignored.
-Without a config file, command-line values override built-in defaults. The
-server listens on 0.0.0.0 and :: (port 2222) and uses admin/admpass for password login.
+Without a config file, command-line values override built-in defaults. By default
+the server listens on 0.0.0.0 and :: (port 2222) and uses admin/admpass for
+password login.
 
   # host = "0.0.0.0"   # omit for dual-stack (0.0.0.0 and ::); set to bind a single address
   port = 2222
@@ -521,6 +589,15 @@ fn apply_cli_flag(cli: &mut Cli, flag: &str, value: String) -> Result<()> {
         "--password" => set_once(&mut cli.password, "--password", value),
         "--host-key" => set_once(&mut cli.host_key, "--host-key", PathBuf::from(value)),
         "--config" => set_once(&mut cli.config, "--config", PathBuf::from(value)),
+        "--et-config" => set_once(&mut cli.et_config, "--et-config", PathBuf::from(value)),
+        "--et-network" => set_once(&mut cli.et_network, "--et-network", value),
+        "--et-secret" => set_once(&mut cli.et_secret, "--et-secret", value),
+        "--et-ip" => set_once(&mut cli.et_ip, "--et-ip", value),
+        "--et-hostname" => set_once(&mut cli.et_hostname, "--et-hostname", value),
+        "--et-peer" => {
+            cli.et_peers.push(value);
+            Ok(())
+        }
         other => bail!("unknown argument: {other}"),
     }
 }
@@ -543,7 +620,11 @@ where
         }
         match arg {
             "-h" | "--help" => return Ok(CliCommand::Help),
-            "--host" | "--port" | "--user" | "--password" | "--host-key" | "--config" => {
+            "--et-dhcp" => cli.et_dhcp = true,
+            "--et-tun" => cli.et_tun = true,
+            "--host" | "--port" | "--user" | "--password" | "--host-key" | "--config"
+            | "--et-config" | "--et-network" | "--et-secret" | "--et-ip" | "--et-hostname"
+            | "--et-peer" => {
                 let value = take_value(arg, &mut args)?;
                 apply_cli_flag(&mut cli, arg, value)?;
             }
@@ -563,10 +644,55 @@ fn parse_cli_port(value: Option<&str>) -> Result<Option<u16>> {
         .transpose()
 }
 
-pub fn resolve_startup(cli: &Cli, file: Option<ParsedConfig>) -> Result<(Listen, ServerConfig)> {
+pub fn resolve_startup(
+    cli: &Cli,
+    file: Option<ParsedConfig>,
+) -> Result<(Listen, ServerConfig, MeshConfig)> {
     let file_host = file.as_ref().and_then(|config| config.host.as_deref());
     let file_port = file.as_ref().and_then(|config| config.port);
     let file_host_key = file.as_ref().and_then(|config| config.host_key.as_deref());
+
+    let mut mesh = file
+        .as_ref()
+        .map(|config| config.mesh.clone())
+        .unwrap_or_default();
+    if let Some(path) = &cli.et_config {
+        mesh.config_file = Some(path.clone());
+    }
+    if let Some(network) = &cli.et_network {
+        mesh.network_name = Some(network.clone());
+    }
+    if let Some(secret) = &cli.et_secret {
+        mesh.network_secret = Some(secret.clone());
+    }
+    if let Some(ip) = &cli.et_ip {
+        mesh.ipv4 = Some(ip.clone());
+    }
+    if cli.et_dhcp {
+        mesh.dhcp = true;
+    }
+    if let Some(hostname) = &cli.et_hostname {
+        mesh.hostname = Some(hostname.clone());
+    }
+    if !cli.et_peers.is_empty() {
+        mesh.peers.extend(cli.et_peers.iter().cloned());
+    }
+    if cli.et_tun {
+        mesh.no_tun = false;
+    }
+
+    if mesh.is_active() {
+        if !mesh.no_tun && !crate::mesh::HAS_TUN_SUPPORT {
+            bail!(
+                "TUN mode (--et-tun / [easytier].no-tun = false) is not supported in this build"
+            );
+        }
+        if mesh.config_file.is_none() && mesh.network_name.is_none() {
+            bail!(
+                "EasyTier requires --et-network / [easytier].network or --et-config / [easytier].config"
+            );
+        }
+    }
 
     let hosts = match file_host.or(cli.host.as_deref()) {
         Some(host) => vec![host.to_string()],
@@ -598,6 +724,7 @@ pub fn resolve_startup(cli: &Cli, file: Option<ParsedConfig>) -> Result<(Listen,
             host_key,
         },
         auth,
+        mesh,
     ))
 }
 

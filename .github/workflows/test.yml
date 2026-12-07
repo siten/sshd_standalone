@@ -28,6 +28,21 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler cmake libclang-dev
+
+      - name: Install build dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install -y protoc
+          if (Test-Path 'C:\Program Files\7-Zip') {
+            "C:\Program Files\7-Zip" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
@@ -45,6 +60,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios-sim
+
+      - name: Install build dependencies
+        run: brew install protobuf cmake
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -74,17 +92,21 @@ jobs:
           CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: bash .github/ios-sim-runner.sh
 
   android:
-    # Hosted runners have no arm64 Android device, so this links the tests only.
-    name: cargo ndk test --no-run (Android arm64-v8a)
+    name: cargo ndk test (Android)
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
 
-      - name: Install Rust toolchain and Android target
+      - name: Install Rust toolchain and Android targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler cmake
 
       - name: Install Android NDK
         id: ndk
@@ -98,7 +120,28 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
-      - name: Compile tests
-        run: cargo ndk -P 23 -t arm64-v8a test --no-run
+      - name: Compile tests (arm64-v8a and x86_64)
+        run: |
+          cargo ndk -P 24 -t arm64-v8a test --no-run
+          cargo ndk -P 24 -t x86_64 test --no-run
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+
+      - name: Enable KVM for Android emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run unit tests on Android emulator (x86_64)
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          CARGO_TARGET_X86_64_LINUX_ANDROID_RUNNER: bash .github/android-emu-runner.sh
+        with:
+          api-level: 29
+          arch: x86_64
+          target: default
+          profile: pixel_2
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: cargo ndk -P 24 -t x86_64 test

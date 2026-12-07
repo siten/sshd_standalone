@@ -3,6 +3,10 @@ name = "sshd_standalone"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = ["embed-easytier"]
+embed-easytier = ["dep:easytier"]
+
 [dependencies]
 russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
 russh-sftp = "3.0"
@@ -16,12 +20,31 @@ shell-words = "1"
 subtle = "2"
 portable-pty = "0.9"
 
+[target.'cfg(target_os = "windows")'.dependencies]
+easytier = { git = "https://github.com/EasyTier/EasyTier.git", tag = "v2.6.4", default-features = false, features = ["wireguard", "websocket", "smoltcp", "socks5", "quic", "zstd"], optional = true }
+
+# EasyTier turns on cfg(mobile) for Android and iOS. That code names TUN and
+# MagicDNS types even though this binary never opens a TUN device on mobile.
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+easytier = { git = "https://github.com/EasyTier/EasyTier.git", tag = "v2.6.4", default-features = false, features = ["wireguard", "websocket", "smoltcp", "socks5", "quic", "zstd", "tun", "magic-dns"], optional = true }
+
+# libc >= 0.2.190 restricted macOS/Apple sys_control and routing constants to
+# target_os = "macos", breaking netdev and nix on aarch64-apple-ios(-sim).
+# 0.2.186 matches EasyTier v2.6.4's Cargo.lock and keeps those items on iOS.
+[target.'cfg(target_os = "ios")'.dependencies]
+libc = "=0.2.186"
+
+[target.'cfg(not(any(target_os = "windows", target_os = "android", target_os = "ios")))'.dependencies]
+easytier = { git = "https://github.com/EasyTier/EasyTier.git", tag = "v2.6.4", optional = true }
+
 [patch.crates-io]
 # Unified Windows ConPTY shutdown with cancellable pipes and completion tracking.
 portable-pty = { path = "vendor/portable-pty" }
+# Avoid linking WinPcap/Npcap Packet.lib on Windows; iphlpapi provides adapter enumeration.
+pnet_datalink = { path = "vendor/pnet_datalink" }
 
 [[bin]]
-name = "sshd_standalone"
+name = "sshd_mesh"
 path = "src/main.rs"
 
 [profile.release]

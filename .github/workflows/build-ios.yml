@@ -18,14 +18,18 @@ jobs:
         with:
           targets: aarch64-apple-ios
 
+      - name: Install build dependencies
+        run: brew install protobuf cmake
+
       - name: Build for iPhone
         run: |
           export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+          export IPHONEOS_DEPLOYMENT_TARGET=14.0
           cargo build --release --target aarch64-apple-ios
 
       - name: Upload binary
         uses: actions/upload-artifact@v7
         with:
-          name: sshd_standalone-ios-arm64
-          path: target/aarch64-apple-ios/release/sshd_standalone
+          name: sshd_mesh-ios-arm64
+          path: target/aarch64-apple-ios/release/sshd_mesh
           if-no-files-found: error

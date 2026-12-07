@@ -15,6 +15,7 @@
 //! ignored whenever a config is loaded. `--config` explicitly selects the file.
 
 mod host_key;
+mod mesh;
 mod scp;
 mod server_config;
 mod session;
@@ -167,7 +168,10 @@ pub(crate) async fn run_listeners(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,easytier=warn,quinn=warn,tracing=warn"),
+    )
+    .init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli = match parse_cli(args.iter().map(String::as_str)) {
@@ -183,7 +187,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let file = load_startup_config(cli.config.as_deref())?;
-    let (listen, auth) = match resolve_startup(&cli, file) {
+    let (listen, auth, mesh_cfg) = match resolve_startup(&cli, file) {
         Ok(startup) => startup,
         Err(error) => {
             eprintln!("{error}");
@@ -219,6 +223,24 @@ async fn main() -> anyhow::Result<()> {
         .iter()
         .map(TcpListener::local_addr)
         .collect::<std::io::Result<Vec<_>>>()?;
+
+    let mesh_handle = if mesh_cfg.is_active() {
+        let handle = mesh::start_mesh(&mesh_cfg).await?;
+        if let Some(vip) = handle.virtual_ip() {
+            log::info!(
+                "Embedded EasyTier started (no_tun={}, virtual_ip={vip})",
+                mesh_cfg.no_tun
+            );
+        } else {
+            log::info!(
+                "Embedded EasyTier started (no_tun={})",
+                mesh_cfg.no_tun
+            );
+        }
+        Some(handle)
+    } else {
+        None
+    };
     let listening = local_addrs
         .iter()
         .map(SocketAddr::to_string)
@@ -240,7 +262,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    tokio::select! {
+    let run_result = tokio::select! {
         res = run_listeners(server, Arc::new(russh_config), listeners) => res,
         signal = tokio::signal::ctrl_c() => {
             if let Err(err) = signal {
@@ -250,7 +272,11 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+    };
+    if let Some(handle) = mesh_handle {
+        handle.shutdown().await;
     }
+    run_result
 }
 
 #[cfg(test)]

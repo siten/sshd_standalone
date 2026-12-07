@@ -191,7 +191,7 @@ fn scan_login(text: &str) -> ScannedLogin {
             Some(Section::Passwords) => {
                 scanned.passwords.push(parse_password(line).unwrap());
             }
-            None => {}
+            Some(Section::EasyTier) | None => {}
         }
     }
     scanned
@@ -522,8 +522,10 @@ fn server_settings_are_optional_and_paths_are_relative_to_the_config() {
 
 #[test]
 fn example_config_enables_password_key_and_certificate() {
+    // Content is compiled in so the test can run where the source tree is
+    // absent. The path is only the base for relative settings.
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/server.conf");
-    let example = std::fs::read_to_string(&path).unwrap();
+    let example = include_str!("../examples/server.conf").to_string();
     let fallback = LoginFallback {
         public_key: ed25519(),
         ca: ed25519(),
@@ -548,7 +550,8 @@ fn no_config_uses_cli_overrides_and_built_in_defaults() {
     let CliCommand::Run(empty) = parse_cli(std::iter::empty::<&str>()).unwrap() else {
         panic!("help");
     };
-    let (listen, config) = resolve_startup(&empty, None).unwrap();
+    let (listen, config, mesh) = resolve_startup(&empty, None).unwrap();
+    assert!(!mesh.is_active());
     assert_eq!(listen.hosts, vec!["0.0.0.0", "::"]);
     assert_eq!(listen.port, 2222);
     assert_eq!(listen.host_key, None);
@@ -569,7 +572,7 @@ fn no_config_uses_cli_overrides_and_built_in_defaults() {
     .unwrap() else {
         panic!("help");
     };
-    let (listen, config) = resolve_startup(&cli_overrides, None).unwrap();
+    let (listen, config, _) = resolve_startup(&cli_overrides, None).unwrap();
     assert_eq!(listen.hosts, vec!["10.0.0.8"]);
     assert_eq!(listen.port, 22);
     assert_eq!(listen.host_key.as_deref(), Some(Path::new("cli-key")));
@@ -599,7 +602,7 @@ fn config_file_merges_listen_fields_but_owns_authentication() {
         "host = \"127.0.0.1\"\nport = 2200\nhost-key = \"keys/host_key\"\n[passwords]\nalice = \"secret\"\n",
     );
     let file = ParsedConfig::from_file(&file_config_path).unwrap();
-    let (listen, config) = resolve_startup(&cli_with_bad_port, Some(file)).unwrap();
+    let (listen, config, _) = resolve_startup(&cli_with_bad_port, Some(file)).unwrap();
     assert_eq!(listen.hosts, vec!["127.0.0.1"]);
     assert_eq!(listen.port, 2200);
     assert_eq!(
@@ -631,7 +634,7 @@ fn config_file_merges_listen_fields_but_owns_authentication() {
     let (_listen_fallback_dir, listen_fallback_path) =
         write_config("[passwords]\nalice = \"secret\"\n");
     let file = ParsedConfig::from_file(&listen_fallback_path).unwrap();
-    let (listen, config) = resolve_startup(&cli_overrides, Some(file)).unwrap();
+    let (listen, config, _) = resolve_startup(&cli_overrides, Some(file)).unwrap();
     assert_eq!(listen.hosts, vec!["10.0.0.8"]);
     assert_eq!(listen.port, 22);
     assert_eq!(listen.host_key.as_deref(), Some(Path::new("cli-key")));
@@ -647,7 +650,7 @@ fn config_file_merges_listen_fields_but_owns_authentication() {
     let (_key_only_dir, key_only_path) =
         write_config(&format!("[public_keys]\n{}\n", openssh(&key)));
     let file = ParsedConfig::from_file(&key_only_path).unwrap();
-    let (_, config) = resolve_startup(&cli_overrides, Some(file)).unwrap();
+    let (_, config, _) = resolve_startup(&cli_overrides, Some(file)).unwrap();
     assert!(config.accepts_public_key(key.public_key()));
     assert!(!config.accepts_password("bob", "s"));
 }
@@ -674,4 +677,92 @@ fn bom_and_inline_comments_are_supported() {
     assert_eq!(parsed.port, Some(2200));
     assert!(parsed.auth.accepts_password("alice", "s#cret"));
     assert!(!parsed.auth.accepts_password("alice", "wrong"));
+}
+
+#[test]
+fn easytier_cli_enables_mesh_and_keeps_dual_stack_listen_defaults() {
+    let CliCommand::Run(cli) = parse_cli([
+        "--et-network",
+        "mynet",
+        "--et-secret",
+        "sec",
+        "--et-peer",
+        "tcp://1.2.3.4:11010",
+        "--et-peer",
+        "udp://5.6.7.8:11010",
+        "--et-ip",
+        "10.144.144.2/24",
+    ])
+    .unwrap() else {
+        panic!("help");
+    };
+    let (listen, _, mesh) = resolve_startup(&cli, None).unwrap();
+    assert!(mesh.is_active());
+    assert!(mesh.no_tun);
+    assert_eq!(mesh.network_name.as_deref(), Some("mynet"));
+    assert_eq!(mesh.network_secret.as_deref(), Some("sec"));
+    assert_eq!(mesh.ipv4.as_deref(), Some("10.144.144.2/24"));
+    assert_eq!(
+        mesh.peers,
+        vec!["tcp://1.2.3.4:11010", "udp://5.6.7.8:11010"]
+    );
+    assert_eq!(listen.hosts, vec!["0.0.0.0", "::"]);
+
+    // Explicit --et-tun succeeds when TUN support is compiled in (Linux/macOS),
+    // and fails fast on platforms without TUN support (Windows/Android/iOS).
+    let CliCommand::Run(cli_tun) = parse_cli(["--et-network", "mynet", "--et-tun"]).unwrap() else {
+        panic!("help");
+    };
+    let tun_res = resolve_startup(&cli_tun, None);
+    if crate::mesh::HAS_TUN_SUPPORT {
+        let (_, _, mesh_tun) = tun_res.unwrap();
+        assert!(!mesh_tun.no_tun);
+    } else {
+        assert!(tun_res.is_err());
+    }
+
+    // --et-dhcp without --et-network or --et-config is rejected.
+    let CliCommand::Run(cli_dhcp_only) = parse_cli(["--et-dhcp"]).unwrap() else {
+        panic!("help");
+    };
+    assert!(resolve_startup(&cli_dhcp_only, None).is_err());
+}
+
+#[test]
+fn easytier_config_section_parses_and_resolves_relative_config_path() {
+    let (dir, config_path) = write_config(
+        "[passwords]\nalice = \"secret\"\n[easytier]\nconfig = \"et.toml\"\nnetwork = \"demo\"\npeer = \"tcp://127.0.0.1:11010\"\nno-tun = true\n",
+    );
+    let parsed = ParsedConfig::from_file(&config_path).unwrap();
+    assert!(parsed.mesh.is_active());
+    assert_eq!(
+        parsed.mesh.config_file.as_deref(),
+        Some(dir.0.join("et.toml").as_path())
+    );
+    assert_eq!(parsed.mesh.network_name.as_deref(), Some("demo"));
+    assert_eq!(parsed.mesh.peers, vec!["tcp://127.0.0.1:11010"]);
+    assert!(parsed.mesh.no_tun);
+
+    let CliCommand::Run(empty) = parse_cli(std::iter::empty::<&str>()).unwrap() else {
+        panic!("help");
+    };
+    let (listen, _, mesh) = resolve_startup(&empty, Some(parsed)).unwrap();
+    assert!(mesh.is_active());
+    assert_eq!(listen.hosts, vec!["0.0.0.0", "::"]);
+}
+
+#[test]
+fn easytier_enabled_false_disables_mesh_and_keeps_default_listen() {
+    let (_dir, config_path) = write_config(
+        "[passwords]\nalice = \"secret\"\n[easytier]\nnetwork = \"demo\"\nip = \"10.144.144.1/24\"\npeer = \"tcp://127.0.0.1:11010\"\ndhcp = true\nenabled = false\n",
+    );
+    let parsed = ParsedConfig::from_file(&config_path).unwrap();
+    assert!(!parsed.mesh.is_active());
+
+    let CliCommand::Run(empty) = parse_cli(std::iter::empty::<&str>()).unwrap() else {
+        panic!("help");
+    };
+    let (listen, _, mesh) = resolve_startup(&empty, Some(parsed)).unwrap();
+    assert!(!mesh.is_active());
+    assert_eq!(listen.hosts, vec!["0.0.0.0", "::"]);
 }
